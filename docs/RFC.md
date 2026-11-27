@@ -37,6 +37,7 @@ Do ponto de vista técnico, a transição de status em `OrderService.changeStatu
 ### Visão Arquitetural
 
 ```mermaid
+%%{init: {'theme': 'base', 'themeVariables': { 'primaryColor': '#1e3a8a', 'primaryTextColor': '#f8fafc', 'primaryBorderColor': '#60a5fa', 'lineColor': '#3b82f6', 'secondaryColor': '#0f766e', 'tertiaryColor': '#1e293b', 'edgeLabelBackground': '#1e293b', 'textColor': '#f8fafc' }}}%%
 flowchart LR
     API["API OMS"] -->|Transação atômica| DB[("MySQL Outbox")]
     DB -->|Polling 2s| Worker["Webhook Worker"]
