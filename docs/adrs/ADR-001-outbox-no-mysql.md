@@ -1,54 +1,73 @@
 # ADR-001: Adoção do Padrão Transactional Outbox no MySQL
 
-## Status
+**Status:** Aceito
+**Data:** 2026-11-26
+**Usado por:**
+- [ADR-002: Worker em Processo Separado com Polling de 2 Segundos](./ADR-002-worker-separado-em-polling.md)
+- [ADR-003: Política de Retry com Backoff Exponencial e DLQ em Tabela Separada](./ADR-003-retry-backoff-exponencial-e-dlq.md)
+- [ADR-007: Snapshot do Payload Enxuto na Inserção da Outbox e Chaves UUID](./ADR-007-snapshot-de-payload-e-uuids-na-outbox.md)
 
-Aceito — definido na reunião técnica de arquitetura (quinta-feira, 09:00).
+**Relacionado a:** [ADR-005: Garantia de Entrega At-Least-Once com Deduplicação via X-Event-Id](./ADR-005-entrega-at-least-once-com-event-id.md)
 
-**Decisores:** Larissa (Tech Lead), Diego (Engenheiro Sênior, Plataforma), Bruno (Engenheiro Pleno, Pedidos), Marcos (PM), Sofia (Segurança).
+## Contexto e Declaração do Problema
 
-## Contexto
+Três clientes B2B estratégicos (Atlas Comercial, MaxDistribuição e Nova Cargo) formalizaram a necessidade de receber notificações outbound em tempo quase real (abaixo de 10 segundos) quando o status de seus pedidos muda no OMS, eliminando o polling recorrente contra a API de listagem de pedidos.
 
-Três clientes B2B (Atlas Comercial, MaxDistribuição e Nova Cargo) solicitaram notificações outbound em tempo quase real (abaixo de 10 segundos) quando o status de seus pedidos muda no OMS, em substituição ao polling recorrente em `GET /api/v1/orders`.
+No estado atual da aplicação, a transição de status de um pedido já ocorre dentro de uma transação ACID no MySQL 8.0 que valida a máquina de estados, debita ou repõe estoque e grava o histórico de auditoria. A equipe de engenharia é reduzida e não opera nenhum broker de mensageria ou fila distribuída em produção.
 
-Na aplicação atual, a transição de status ocorre em `OrderService.changeStatus` ([src/modules/orders/order.service.ts](../../src/modules/orders/order.service.ts)), dentro de uma transação Prisma (`this.prisma.$transaction`) que já executa validação da máquina de estados ([src/modules/orders/order.status.ts](../../src/modules/orders/order.status.ts)), débito ou reposição de estoque em `products`, atualização de `orders.status` e gravação em `order_status_history`. O banco de dados único em produção é MySQL 8.0 ([prisma/schema.prisma](../../prisma/schema.prisma)), e o time de engenharia é enxuto, sem infraestrutura dedicada de mensageria ou broker de filas no projeto.
+O problema arquitetural é como desacoplar o envio HTTP externo da transação crítica de pedidos garantindo atomicidade estrita: toda mudança de status confirmada deve produzir seu evento correspondente e nenhuma transação revertida pode gerar notificações fantasmas.
 
-É necessário garantir que nenhuma mudança de status confirmada deixe de gerar evento de webhook, e que nenhuma transação revertida (ex.: `InsufficientStockError` ou falha de banco) dispare notificações fantasmas.
+## Direcionadores da Decisão
 
-## Decisão
-
-Adotar o padrão **Transactional Outbox** utilizando o próprio banco MySQL existente:
-
-1. Criar uma tabela `webhook_outbox` no MySQL, indexada pelos campos de `status` (pendente, processando, falhou, entregue) e `created_at`.
-2. Registrar os eventos de webhook **dentro da mesma transação SQL** executada por `OrderService.changeStatus` em `src/modules/orders/order.service.ts`. Caso a inserção na outbox falhe, toda a transação de mudança de status sofre rollback.
-3. Aplicar o filtro de status configurados nos webhooks ativos do cliente **no momento da inserção**: se nenhum webhook do cliente escuta o novo status, nenhum registro é inserido na outbox.
-4. Um worker separado (detalhado em [ADR-002](./ADR-002-worker-separado-em-polling.md)) lê os registros pendentes em pequenos lotes e realiza os envios HTTP assincronamente.
+- Garantir atomicidade transacional (ACID) entre a mudança de status do pedido e o registro do evento de notificação.
+- Proteger a latência e a disponibilidade da operação crítica de pedidos contra endpoints externos lentos ou fora do ar.
+- Evitar introdução de nova infraestrutura de mensageria para um time pequeno, priorizando simplicidade operacional.
+- Atender à expectativa comercial de entrega em tempo quase real (abaixo de 10 segundos) dentro do prazo estimado de 3 sprints.
+- Evitar escrita desnecessária de eventos para clientes que não assinaram determinado status.
 
 ## Alternativas Consideradas
 
-### 1. Disparo HTTP síncrono dentro de `OrderService.changeStatus`
-- **Prós:** Sem tabelas adicionais nem processo worker; implementação inicial mais curta.
-- **Contras:** Acopla a transação crítica de pedidos e estoque à latência e disponibilidade de endpoints externos. Um cliente lento travaria mudanças de status e manteria locks de banco abertos; um cliente fora do ar criaria o dilema insolúvel entre reverter uma mudança de status legítima ou perder o evento.
-- **Motivo do descarte:** Incompatível com a confiabilidade da transação de pedidos (`[09:04] Bruno`, `[09:06] Diego`).
+1. **Padrão Transactional Outbox no MySQL existente**
+2. **Disparo HTTP síncrono durante a transição de status do pedido**
+3. **Broker externo com Redis Streams**
 
-### 2. Broker dedicado com Redis Streams (ou fila externa)
-- **Prós:** Mecanismo nativo de consumo assíncrono e baixa latência de entrega.
-- **Contras:** Exige provisionar, monitorar e operar nova infraestrutura (ex.: Redis Cluster) em um time pequeno, além de não eliminar sozinho o problema de dual-write entre MySQL e o broker (ainda exigiria outbox ou coordenação adicional para atomicidade).
-- **Motivo do descarte:** Considerado *overengineering* para o porte atual da equipe e da operação (`[09:07] Larissa`, `[09:07] Diego`).
+## Decisão
+
+Opção escolhida: **Padrão Transactional Outbox no MySQL existente**, porque assegura atomicidade forte dentro da mesma transação relacional de mudança de status sem introduzir novos componentes de infraestrutura nem degradar a operação central do OMS.
+
+O registro do evento na outbox acontece na mesma transação que atualiza o pedido, aplica o filtro pelos status configurados nos webhooks ativos do cliente no momento da inserção (evitando linhas ociosas) e conta com índices de status e data de criação para consumo assíncrono em pequenos lotes por um worker separado.
+
+## Prós e Contras das Alternativas
+
+### Padrão Transactional Outbox no MySQL existente
+- **Prós:** Atomicidade nativa via transação ACID do MySQL (commit e rollback conjuntos com a mudança de status).
+- **Prós:** Zero infraestrutura adicional — reutiliza o MySQL 8.0 e o Prisma já operados pela equipe.
+- **Prós:** Desacopla totalmente a resposta da API da disponibilidade ou latência dos servidores dos clientes.
+- **Contras:** Adiciona uma operação de escrita na transação de mudança de status e leituras periódicas no banco.
+- **Contras:** Exige atenção futura ao crescimento histórico da tabela (política de arquivamento pós-30 dias ficou fora de escopo nesta fase).
+
+### Disparo HTTP síncrono durante a transição de status do pedido
+- **Prós:** Dispensa novas tabelas de fila e processo assíncrono dedicado.
+- **Prós:** Menor esforço inicial de modelagem de dados.
+- **Contras:** Clientes lentos mantêm transações e locks de estoque abertos, degradando mudanças de status de outros pedidos.
+- **Contras:** Indisponibilidade externa cria conflito insolúvel entre reverter uma transição legítima ou perder silenciosamente a notificação.
+
+### Broker externo com Redis Streams
+- **Prós:** Consumo assíncrono nativo em memória com latência de entrega muito baixa.
+- **Prós:** Retira a carga de polling assíncrono do banco relacional principal.
+- **Contras:** Exige provisionar, monitorar e operar cluster Redis em produção, caracterizando *overengineering* para o porte da equipe.
+- **Contras:** Não elimina sozinho o problema de escrita dupla (*dual-write*) entre MySQL e o broker, exigindo coordenação adicional para manter atomicidade.
 
 ## Consequências
 
-### Positivas
-- **Atomicidade forte (ACID):** Se a mudança de status comita, o evento na `webhook_outbox` está garantidamente persistido; se sofre rollback, o evento é descartado junto.
-- **Isolamento de falhas externas:** Lentidão ou indisponibilidade do cliente não impactam o tempo de resposta nem o sucesso de `PATCH /api/v1/orders/:id/status`.
-- **Zero nova infraestrutura:** Reaproveita o MySQL 8.0 e o Prisma já operados pela equipe.
-- **Menor volume de escrita na outbox:** A filtragem por status na inserção evita registros desnecessários para clientes que não assinam determinado evento.
+A decisão consolida o MySQL existente como fonte única de verdade tanto para o estado dos pedidos quanto para a fila transacional de eventos outbound, eliminando toda uma classe de inconsistências entre banco e mensageria. Caso ocorra falha ao inserir na outbox, toda a transação de mudança de status sofre rollback intencionalmente para impedir perda silenciosa de eventos.
 
-### Negativas e Trade-offs
-- **Carga adicional no MySQL:** A tabela `webhook_outbox` adiciona escritas na transação de pedidos e leituras periódicas do worker, exigindo índices bem definidos em `status` e `created_at` e leitura em batches pequenos.
-- **Crescimento histórico da tabela:** Registros entregues acumulam ao longo do tempo; a estratégia de arquivamento/expurgo (ex.: após 30 dias) foi explicitamente deixada fora do escopo desta fase e precisará ser endereçada futuramente.
-- **Acoplamento transacional no `changeStatus`:** Uma falha inesperada ao inserir na outbox provocará rollback da mudança de status do pedido — trade-off aceito intencionalmente para impedir inconsistência silenciosa.
+Como trade-off operacional, o banco passa a absorver escritas adicionais de eventos e consultas periódicas em lote do processo worker, exigindo indexação adequada por status e ordenação temporal, além de planejamento futuro para arquivamento de registros já entregues.
 
-## Rastreabilidade
+## Referências
 
-- `TRANSCRICAO.md`: `[09:00] Marcos`, `[09:02] Marcos`, `[09:04] Bruno`, `[09:06] Diego`, `[09:07] Larissa`, `[09:07] Diego`, `[09:08] Diego`, `[09:08] Larissa`, `[09:34] Bruno`, `[09:40] Bruno`, `[09:41] Diego`
-- Código base: `src/modules/orders/order.service.ts`, `src/modules/orders/order.status.ts`, `prisma/schema.prisma`
+- `TRANSCRICAO.md` — `[09:00] Marcos`, `[09:04] Bruno`, `[09:06] Diego`, `[09:07] Larissa`, `[09:07] Diego`, `[09:08] Diego`, `[09:34] Bruno`, `[09:40] Bruno`, `[09:41] Diego`
+- `src/modules/orders/order.service.ts:126-179` — Transação atual de mudança de status de pedidos
+- `src/modules/orders/order.status.ts:3-37` — Máquina de estados e regras de movimentação de estoque
+- `prisma/schema.prisma:5-9` — Datasource MySQL do projeto
+- `docker-compose.yml:1-25` — Serviço MySQL 8.0 de infraestrutura local

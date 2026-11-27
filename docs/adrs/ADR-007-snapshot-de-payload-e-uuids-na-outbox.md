@@ -1,56 +1,65 @@
 # ADR-007: Snapshot do Payload Enxuto na Inserção da Outbox e Chaves UUID
 
-## Status
+**Status:** Aceito
+**Data:** 2026-11-26
+**Depende de:** [ADR-001: Adoção do Padrão Transactional Outbox no MySQL](./ADR-001-outbox-no-mysql.md)
+**Relacionado a:**
+- [ADR-004: Autenticação de Webhooks via HMAC-SHA256 com Secret por Endpoint e Rotação em 24h](./ADR-004-autenticacao-hmac-sha256-por-endpoint.md)
+- [ADR-006: Reuso Máximo dos Padrões Arquiteturais e Componentes Existentes](./ADR-006-reuso-dos-padroes-existentes.md)
 
-Aceito — definido na reunião técnica de arquitetura e alinhamento final pós-call (quinta-feira, 09:43–09:52).
+## Contexto e Declaração do Problema
 
-**Decisores:** Larissa (Tech Lead), Diego (Engenheiro Sênior, Plataforma), Bruno (Engenheiro Pleno, Pedidos), Marcos (PM).
+Ao definir o modelo de dados da outbox transacional ([ADR-001](./ADR-001-outbox-no-mysql.md)) e o contrato dos eventos enviados aos clientes B2B, surgiram duas escolhas estruturais com impacto direto em consistência temporal, desempenho e aderência ao schema existente do OMS:
 
-## Contexto
+Primeiro, decidir se o payload do evento deve ser renderizado e persistido já no instante da mudança de status (snapshot) ou montado dinamicamente pelo worker no momento do envio, considerando também o teto máximo de 64 KB sem truncamento e a exclusão da lista de itens do pedido. Segundo, definir se as novas entidades de webhooks utilizam chaves primárias UUID ou inteiros auto-incrementais, dado que todas as entidades de domínio existentes em `prisma/schema.prisma` utilizam UUID.
 
-Ao detalhar a modelagem da tabela `webhook_outbox` e o contrato do evento entregue aos clientes, duas decisões de modelagem precisaram ser fechadas:
-1. **Momento de renderização do payload:** persistir na outbox o JSON já renderizado no instante da mudança de status, ou gravar apenas `order_id` e montar o payload dinamicamente no momento em que o worker realizar o disparo HTTP.
-2. **Tipo de identificador primário:** utilizar chave auto-incremental inteira ou UUID nas novas tabelas de webhooks, considerando que todas as entidades de domínio existentes em [prisma/schema.prisma](../../prisma/schema.prisma) (`User`, `Customer`, `Product`, `Order`, `OrderItem`, `OrderStatusHistory`) utilizam `@id @default(uuid()) @db.Char(36)`.
+## Direcionadores da Decisão
 
-Adicionalmente, foi definido um teto de segurança de **64 KB** para o payload do webhook (`[09:24] Diego`, `[09:24] Larissa`), com erro explícito (sem truncamento) caso ultrapassado.
-
-## Decisão
-
-1. **Snapshot renderizado na inserção:** O payload JSON do evento é renderizado e persistido como **snapshot imutável** na `webhook_outbox` no momento exato da transação de `OrderService.changeStatus`.
-2. **Payload enxuto (sem lista de `items`) e limite de 64 KB:** O snapshot contém apenas os metadados do evento e campos básicos do pedido (`event_id`, `event_type: "order.status_changed"`, `timestamp` em ISO 8601, `order_id`, `order_number`, `from_status`, `to_status`, `customer_id` e `total_cents`). Caso o cliente precise dos itens completos, consulta `GET /api/v1/orders/:id`. Payloads acima de **64 KB** falham com erro explícito, sem truncamento.
-3. **Chaves primárias UUID:** As novas tabelas do módulo de webhooks (`webhooks`, `webhook_outbox`, `webhook_dead_letter` e registros de entregas) utilizam **UUID** (`Char(36)`), mantendo uniformidade com o schema Prisma do projeto e servindo diretamente como `X-Event-Id` / `X-Webhook-Id`.
+- Preservar fidelidade histórica exata do estado do pedido no instante da transição, inclusive em retries tardios ou replays de DLQ.
+- Manter payloads enxutos, previsíveis e bem abaixo do limite de 64 KB definido pela engenharia e segurança.
+- Desacoplar o worker de consultas adicionais às tabelas de pedidos no momento do envio HTTP.
+- Manter uniformidade de identificadores UUID em todo o schema de banco e contratos de validação da API.
 
 ## Alternativas Consideradas
 
-### 1. Guardar apenas `order_id` na outbox e renderizar o payload na hora do envio (lazy rendering)
-- **Prós:** Menor espaço ocupado por linha na tabela `webhook_outbox`.
-- **Contras:** Se o pedido sofrer novas alterações de status ou dados antes do envio (ou durante um retry/replay horas depois), o worker consultaria o estado mais recente do pedido e enviaria um payload inconsistente com o momento em que a transição ocorreu; além disso, exigiria joins/queries adicionais no banco a cada tentativa de envio.
-- **Motivo do descarte:** Gera inconsistência temporal nos eventos e efeitos colaterais indesejados em retries (`[09:51] Bruno`, `[09:52] Larissa`, `[09:52] Diego`).
+1. **Snapshot imutável do payload enxuto (sem itens) na inserção da outbox com chaves UUID**
+2. **Persistir apenas referência do pedido na outbox e renderizar payload no envio (*lazy rendering*)**
+3. **Snapshot completo incluindo todos os itens do pedido com chaves auto-incrementais**
 
-### 2. Incluir todos os `items` do pedido no payload do webhook
-- **Prós:** Evita que o cliente precise chamar `GET /api/v1/orders/:id` para obter detalhes dos itens.
-- **Contras:** Infla o tamanho do payload na outbox, na DLQ, no histórico de deliveries e na rede, aproximando eventos grandes do limite de 64 KB.
-- **Motivo do descarte:** Decidido manter o payload enxuto e delegar detalhamento sob demanda ao endpoint REST existente (`[09:43] Diego`, `[09:44] Bruno`).
+## Decisão
 
-### 3. IDs auto-incrementais inteiros na `webhook_outbox`
-- **Prós:** Índice primário menor e ordenação natural por inteiro.
-- **Contras:** Rompe a convenção de UUID adotada em todas as entidades de domínio do OMS e exige uma coluna extra separada para gerar o UUID do `X-Event-Id`.
-- **Motivo do descarte:** Priorizada a padronização com o restante do projeto (`[09:51] Larissa`).
+Opção escolhida: **Snapshot imutável do payload enxuto (sem itens) na inserção da outbox com chaves UUID**, porque garante integridade temporal dos eventos mesmo horas após a transição, mantém as mensagens compactas abaixo do teto de 64 KB e respeita o padrão uniforme de UUIDs do projeto.
+
+O payload gravado na inserção carrega apenas metadados do evento e atributos básicos do pedido (sem a lista de itens); caso o consumidor precise de detalhamento dos itens, consulta a API de pedidos existente. Payloads acima de 64 KB falham explicitamente sem truncamento.
+
+## Prós e Contras das Alternativas
+
+### Snapshot imutável do payload enxuto (sem itens) na inserção da outbox com chaves UUID
+- **Prós:** Fidelidade temporal absoluta — retries após horas ou replays manuais refletem exatamente o estado no momento da mudança de status.
+- **Prós:** Worker permanece desacoplado do domínio de pedidos, enviando e assinando diretamente o corpo já persistido.
+- **Prós:** Ausência de itens mantém o tamanho previsível abaixo de 64 KB e UUIDs mantêm uniformidade em todo o projeto.
+- **Contras:** Consome mais espaço de armazenamento na outbox e DLQ em comparação a gravar apenas um identificador de referência.
+- **Contras:** Clientes que necessitarem dos itens precisam realizar chamada adicional à API REST de consulta de pedido.
+
+### Persistir apenas referência do pedido na outbox e renderizar payload no envio (*lazy rendering*)
+- **Prós:** Reduz o espaço ocupado por registro na tabela de outbox.
+- **Contras:** Mutações posteriores no pedido antes do envio ou durante retries fazem o evento refletir estado divergente da transição original.
+- **Contras:** Obriga o worker a realizar consultas e joins adicionais nas tabelas de pedidos a cada tentativa de disparo.
+
+### Snapshot completo incluindo todos os itens do pedido com chaves auto-incrementais
+- **Prós:** Evita requisição subsequente do cliente para buscar itens e reduz fragmentação de índice primário no MySQL.
+- **Contras:** Pedidos com muitos itens inflam armazenamento, tráfego e histórico de entregas, aproximando-se do limite de 64 KB.
+- **Contras:** Quebra a convenção de chaves UUID adotada em todas as entidades de domínio do schema Prisma.
 
 ## Consequências
 
-### Positivas
-- **Fidelidade histórica do evento:** Mesmo em retries após horas ou replays manuais da DLQ, o payload entregue reflete exatamente o estado do pedido no instante da transição.
-- **Worker mais simples e rápido:** O worker envia o payload já serializado e assina exatamente o mesmo corpo sem consultas extras à tabela `orders`.
-- **Payload previsível e abaixo de 64 KB:** A exclusão de `items` mantém o tamanho do JSON pequeno e estável.
-- **Consistência de schema e API:** Todos os identificadores (`webhookId`, `eventId`, `deliveryId`) seguem o padrão UUID validável via `z.string().uuid()`.
+A persistência de snapshots enxutos em chaves UUID torna os eventos autocontidos, imutáveis e seguros para assinatura HMAC e reprocessamento tardio, além de simplificar o processamento no worker.
 
-### Negativas e Trade-offs
-- **Maior uso de armazenamento na outbox e DLQ:** Persistir o JSON renderizado ocupa mais espaço em disco do que armazenar apenas referências por ID — mitigado pelo payload enxuto sem `items` e pelo teto de 64 KB.
-- **Chamada adicional do cliente quando precisar de itens:** Consumidores que necessitem dos itens do pedido precisarão executar um callback em `GET /api/v1/orders/:id`.
-- **Ordenação explícita por `created_at`:** Como UUID v4 não é estritamente monotônico, o worker não pode ordenar por `id` e depende do índice em `(status, created_at)` conforme [ADR-001](./ADR-001-outbox-no-mysql.md) e [ADR-002](./ADR-002-worker-separado-em-polling.md).
+Como trade-off, o armazenamento na outbox e na DLQ cresce proporcionalmente ao JSON serializado, a ordenação de leitura do worker depende explicitamente de índice temporal (pois UUIDs não são sequenciais) e consumidores que desejam o detalhamento de itens assumem uma consulta adicional à API de pedidos.
 
-## Rastreabilidade
+## Referências
 
-- `TRANSCRICAO.md`: `[09:23] Sofia`, `[09:24] Diego`, `[09:24] Larissa`, `[09:43] Marcos`, `[09:43] Diego`, `[09:44] Bruno`, `[09:51] Diego`, `[09:51] Larissa`, `[09:51] Bruno`, `[09:52] Larissa`, `[09:52] Diego`, `[09:52] Bruno`
-- Código base: `prisma/schema.prisma`, `src/modules/orders/order.schemas.ts`
+- `TRANSCRICAO.md` — `[09:23] Sofia`, `[09:24] Diego`, `[09:24] Larissa`, `[09:43] Diego`, `[09:44] Bruno`, `[09:51] Diego`, `[09:51] Larissa`, `[09:51] Bruno`, `[09:52] Larissa`, `[09:52] Diego`
+- `prisma/schema.prisma:25-131` — Padrão uniforme de chaves primárias UUID (`@db.Char(36)`) nas entidades do OMS
+- `src/modules/orders/order.schemas.ts:4-16` — Validação padronizada de identificadores UUID com Zod
+- `src/modules/orders/order.repository.ts:47-60` — Consulta existente de pedido com itens para detalhamento sob demanda

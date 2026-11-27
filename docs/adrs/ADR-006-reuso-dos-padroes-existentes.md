@@ -1,57 +1,67 @@
-# ADR-006: Reuso Máximo dos Padrões Arquiteturais e Componentes Existentes do Projeto
+# ADR-006: Reuso Máximo dos Padrões Arquiteturais e Componentes Existentes
 
-## Status
+**Status:** Aceito
+**Data:** 2026-11-26
+**Relacionado a:**
+- [ADR-002: Worker em Processo Separado com Polling de 2 Segundos](./ADR-002-worker-separado-em-polling.md)
+- [ADR-004: Autenticação de Webhooks via HMAC-SHA256 com Secret por Endpoint e Rotação em 24h](./ADR-004-autenticacao-hmac-sha256-por-endpoint.md)
+- [ADR-007: Snapshot do Payload Enxuto na Inserção da Outbox e Chaves UUID](./ADR-007-snapshot-de-payload-e-uuids-na-outbox.md)
 
-Aceito — definido na reunião técnica de arquitetura (quinta-feira, 09:00).
+## Contexto e Declaração do Problema
 
-**Decisores:** Larissa (Tech Lead), Bruno (Engenheiro Pleno, Pedidos), Diego (Engenheiro Sênior, Plataforma), Sofia (Segurança).
+A codebase atual do OMS possui uma arquitetura modular monolítica muito consistente entre seus domínios existentes (`auth`, `users`, `customers`, `products` e `orders`), compartilhando a mesma convenção de camadas por módulo, hierarquia centralizada de erros de aplicação, middleware unificado de tratamento de exceções, validação de entrada via Zod, autenticação/autorização JWT e logging estruturado com Pino.
 
-## Contexto
+Ao introduzir o novo domínio de webhooks e seu ponto de integração com a mudança de status de pedidos, é necessário decidir se a funcionalidade seguirá integralmente as convenções internas do repositório ou se adotará estrutura independente, novas bibliotecas ou acoplamento direto entre repositórios de módulos distintos.
 
-O repositório do OMS já possui convenções arquiteturais bem definidas e consistentes entre todos os domínios (`auth`, `users`, `customers`, `products`, `orders`):
-- Organização modular em `src/modules/<domínio>/` contendo `controller`, `service`, `repository`, `routes` e `schemas` (ex.: `src/modules/orders/` e `src/modules/customers/`).
-- Montagem centralizada de dependências em [src/app.ts](../../src/app.ts) (`buildControllers`) e registro de rotas sob `/api/v1` em [src/routes/index.ts](../../src/routes/index.ts).
-- Hierarquia de erros baseada em `AppError` ([src/shared/errors/app-error.ts](../../src/shared/errors/app-error.ts)) com subclasses tipadas e códigos em `UPPER_SNAKE_CASE` ([src/shared/errors/http-errors.ts](../../src/shared/errors/http-errors.ts), como `InsufficientStockError` / `INSUFFICIENT_STOCK` e `InvalidStatusTransitionError` / `INVALID_STATUS_TRANSITION`).
-- Tratamento centralizado em [src/middlewares/error.middleware.ts](../../src/middlewares/error.middleware.ts) para `AppError`, `ZodError` e erros conhecidos do Prisma (`P2002`, `P2025`).
-- Validação de entrada com Zod via [src/middlewares/validate.middleware.ts](../../src/middlewares/validate.middleware.ts), autenticação/autorização JWT via `authenticate` e `requireRole` em [src/middlewares/auth.middleware.ts](../../src/middlewares/auth.middleware.ts), paginação padronizada em [src/shared/http/response.ts](../../src/shared/http/response.ts) e logging estruturado com Pino em [src/shared/logger/index.ts](../../src/shared/logger/index.ts).
+## Direcionadores da Decisão
 
-Introduzir bibliotecas paralelas, novo estilo arquitetural ou acoplamento excessivo entre repositórios aumentaria o custo cognitivo e de manutenção para uma equipe pequena, além de arriscar o prazo estimado de 3 sprints.
-
-## Decisão
-
-Implementar a feature de webhooks **reaproveitando integralmente a estrutura, middlewares e convenções já existentes no projeto**:
-
-1. **Módulo padrão:** Criar `src/modules/webhooks/` seguindo exatamente a separação `webhook.controller.ts`, `webhook.service.ts`, `webhook.repository.ts`, `webhook.routes.ts` e `webhook.schemas.ts`, além do processador do worker (`webhook.worker.ts` ou `webhook.processor.ts`) chamado por `src/worker.ts`.
-2. **Erros com prefixo `WEBHOOK_`:** Estender `AppError` (e subclasses de `src/shared/errors/http-errors.ts`) adotando o prefixo obrigatório `WEBHOOK_` para todos os códigos de erro do módulo (ex.: `WEBHOOK_NOT_FOUND`, `WEBHOOK_INVALID_URL`, `WEBHOOK_SECRET_REQUIRED`), deixando o `errorMiddleware` existente serializá-los sem alteração estrutural.
-3. **Middlewares e utilitários compartilhados:** Reutilizar `authenticate` para todo o CRUD de webhooks, `requireRole('ADMIN')` para o endpoint administrativo de replay de DLQ, `validate` com schemas Zod (incluindo validação de URL `https://`), `paginated` para listagens e o logger `Pino` existente (sem introduzir nova biblioteca de logs).
-4. **Integração limpa com `OrderService`:** Em vez de injetar o `WebhookRepository` inteiro dentro de `OrderService` ([src/modules/orders/order.service.ts](../../src/modules/orders/order.service.ts)), expor uma função pura `publishWebhookEvent(tx, order, fromStatus, toStatus)` que recebe o `Prisma.TransactionClient` (`tx`) da transação ativa do `changeStatus`.
-5. **Reuso de banco e isolamento de processo:** O worker reutiliza `DATABASE_URL` e `createPrismaClient()` ([src/config/database.ts](../../src/config/database.ts)), mantendo instância própria de `PrismaClient` por rodar em processo Node.js separado.
+- Reduzir carga cognitiva e tempo de entrega para viabilizar o cronograma estimado de 3 sprints em uma equipe pequena.
+- Manter contratos consistentes de validação, paginação, autenticação, autorização e formato de erros em toda a API REST.
+- Reaproveitar integralmente a infraestrutura transversal existente sem adicionar bibliotecas concorrentes de logging ou tratamento de erro.
+- Minimizar acoplamento entre o domínio de pedidos e o domínio de webhooks no ponto transacional de publicação de eventos.
 
 ## Alternativas Consideradas
 
-### 1. Extrair webhooks para um microsserviço independente com stack/repositório separado
-- **Prós:** Isolamento total de repositório, banco de dados e ciclo de deploy.
-- **Contras:** Quebra a atomicidade simples do Outbox no MySQL dentro da transação de `OrderService.changeStatus`, exige duplicação de auth/RBAC/modelos de pedido e aumenta significativamente o esforço operacional além das 3 sprints planejadas.
-- **Motivo do descarte:** Desalinhado com o tamanho da equipe e com a decisão de Transactional Outbox no mesmo banco ([ADR-001](./ADR-001-outbox-no-mysql.md), `[09:07] Diego`, `[09:11] Diego`).
+1. **Novo módulo seguindo integralmente os padrões do OMS com função pura transacional para integração**
+2. **Injeção direta do repositório completo de webhooks no serviço de pedidos**
+3. **Microsserviço independente de webhooks em repositório e stack separados**
 
-### 2. Injetar `WebhookRepository` diretamente no construtor de `OrderService`
-- **Prós:** Segue injeção de dependência via classe como os demais services.
-- **Contras:** Acopla o domínio de pedidos a todos os métodos de persistência de webhooks, dificultando testes unitários e misturando responsabilidades de módulos.
-- **Motivo do descarte:** Substituído pela função pura `publishWebhookEvent(tx, order, fromStatus, toStatus)` recebendo o transaction client (`[09:41] Bruno`, `[09:41] Diego`).
+## Decisão
+
+Opção escolhida: **Novo módulo seguindo integralmente os padrões do OMS com função pura transacional para integração**, porque maximiza a consistência arquitetural, preserva a atomicidade do Transactional Outbox e mantém baixo acoplamento entre domínios.
+
+O domínio de webhooks será estruturado como mais um módulo padrão sob `src/modules/webhooks/`, reutilizando `AppError` (com todos os novos códigos de erro sob o prefixo `WEBHOOK_`), `errorMiddleware`, validação Zod, `authenticate`, `requireRole('ADMIN')`, paginação padrão e logger Pino. A fronteira com `OrderService` fica restrita a uma função pura de publicação que recebe o cliente de transação Prisma ativo, evitando injeção do repositório completo de webhooks no módulo de pedidos.
+
+## Prós e Contras das Alternativas
+
+### Novo módulo seguindo integralmente os padrões do OMS com função pura transacional para integração
+- **Prós:** Consistência imediata para qualquer engenheiro do time em estrutura de pastas, contratos de erro, validação e logs.
+- **Prós:** O middleware de erro centralizado trata automaticamente as novas exceções `WEBHOOK_*` sem mudanças estruturais.
+- **Prós:** Fronteira enxuta e facilmente testável entre o domínio de pedidos e o enfileiramento na outbox.
+- **Contras:** Evolução do módulo de webhooks permanece acoplada ao ciclo de versionamento, dependências e schema Prisma do monólito modular.
+- **Contras:** Requer pequenos pontos de extensão em arquivos compartilhados de composição, roteamento e redaction de logs.
+
+### Injeção direta do repositório completo de webhooks no serviço de pedidos
+- **Prós:** Segue o mesmo estilo de injeção baseada em classes usado em outros serviços.
+- **Contras:** Acopla o domínio de pedidos a toda a interface de persistência e consulta de webhooks.
+- **Contras:** Torna os testes do módulo de pedidos mais pesados e expande desnecessariamente o grafo de dependências.
+
+### Microsserviço independente de webhooks em repositório e stack separados
+- **Prós:** Independência completa de deploy, escalabilidade e ciclo de vida de código.
+- **Contras:** Inviabiliza a simplicidade do Transactional Outbox dentro da transação local do MySQL de pedidos.
+- **Contras:** Duplica infraestrutura de autenticação, logging e modelos de domínio, excedendo a capacidade da equipe e o prazo de 3 sprints.
 
 ## Consequências
 
-### Positivas
-- **Curva de aprendizado mínima:** Qualquer desenvolvedor familiarizado com `orders`, `customers` ou `users` entende imediatamente a estrutura de `src/modules/webhooks/`.
-- **Consistência de API:** Respostas de erro, validação Zod, autenticação JWT, RBAC e formato de logs seguem o mesmo contrato do restante do OMS.
-- **Menor risco de prazo:** Evita setup de novas bibliotecas ou reescrita de infraestrutura transversal, viabilizando a estimativa de 3 sprints.
-- **Baixo acoplamento no `OrderService`:** A fronteira entre `orders` e `webhooks` fica restrita à assinatura explícita de `publishWebhookEvent(tx, ...)`.
+A decisão acelera a implementação e reduz drasticamente riscos de regressão e divergência de contratos na API do OMS. Os padrões existentes de erro (`AppError` com prefixo `WEBHOOK_`), validação (Zod), RBAC (`requireRole`) e observabilidade (Pino) passam a cobrir webhooks de forma uniforme.
 
-### Negativas e Trade-offs
-- **Base de código monolítica modular:** A evolução do módulo de webhooks continua acoplada ao mesmo repositório, schema Prisma (`prisma/schema.prisma`) e ciclo de versionamento do OMS.
-- **Extensão pontual necessária em arquivos compartilhados:** Embora o `errorMiddleware` não exija mudança, será necessário registrar as novas rotas em `src/routes/index.ts`, instanciar o controller em `src/app.ts` e adicionar campos de secret ao `redactPaths` em `src/shared/logger/index.ts`.
+Como trade-off, o módulo compartilha o mesmo repositório e pipeline de build da API principal, exigindo disciplina na fronteira entre módulos e atenção explícita para estender o `redactPaths` do Pino antes do go-live para proteger segredos de webhook.
 
-## Rastreabilidade
+## Referências
 
-- `TRANSCRICAO.md`: `[09:23] Sofia`, `[09:27] Bruno`, `[09:28] Diego`, `[09:28] Bruno`, `[09:29] Larissa`, `[09:29] Bruno`, `[09:30] Bruno`, `[09:30] Larissa`, `[09:36] Larissa`, `[09:41] Bruno`, `[09:41] Diego`, `[09:48] Larissa`
-- Código base: `src/app.ts`, `src/routes/index.ts`, `src/config/database.ts`, `src/modules/orders/order.service.ts`, `src/middlewares/auth.middleware.ts`, `src/middlewares/error.middleware.ts`, `src/middlewares/validate.middleware.ts`, `src/shared/errors/app-error.ts`, `src/shared/errors/http-errors.ts`, `src/shared/http/response.ts`, `src/shared/logger/index.ts`
+- `TRANSCRICAO.md` — `[09:27] Bruno`, `[09:28] Bruno`, `[09:29] Larissa`, `[09:29] Bruno`, `[09:30] Larissa`, `[09:36] Larissa`, `[09:41] Bruno`, `[09:41] Diego`
+- `src/app.ts:26-76` — Composição modular de controllers e montagem da aplicação Express
+- `src/middlewares/error.middleware.ts:14-65` — Tratamento centralizado de `AppError`, `ZodError` e Prisma
+- `src/shared/errors/http-errors.ts:3-63` — Hierarquia de erros de domínio e convenção de códigos
+- `src/middlewares/auth.middleware.ts:27-61` — Autenticação JWT e autorização `requireRole`
+- `src/modules/orders/order.service.ts:126-179` — Ponto transacional de integração com o domínio de pedidos

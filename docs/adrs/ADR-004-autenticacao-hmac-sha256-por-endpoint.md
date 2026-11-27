@@ -1,54 +1,67 @@
 # ADR-004: Autenticação de Webhooks via HMAC-SHA256 com Secret por Endpoint e Rotação em 24h
 
-## Status
+**Status:** Aceito
+**Data:** 2026-11-26
+**Relacionado a:**
+- [ADR-005: Garantia de Entrega At-Least-Once com Deduplicação via X-Event-Id](./ADR-005-entrega-at-least-once-com-event-id.md)
+- [ADR-006: Reuso Máximo dos Padrões Arquiteturais e Componentes Existentes](./ADR-006-reuso-dos-padroes-existentes.md)
+- [ADR-007: Snapshot do Payload Enxuto na Inserção da Outbox e Chaves UUID](./ADR-007-snapshot-de-payload-e-uuids-na-outbox.md)
 
-Aceito — definido na reunião técnica de arquitetura (quinta-feira, 09:00).
+## Contexto e Declaração do Problema
 
-**Decisores:** Sofia (Segurança), Larissa (Tech Lead), Diego (Engenheiro Sênior, Plataforma), Bruno (Engenheiro Pleno, Pedidos), Marcos (PM).
+Os webhooks outbound trafegam dados de pedidos para endpoints externos expostos na internet e operados por diferentes clientes B2B. O receptor precisa verificar criptograficamente tanto a autenticidade (origem legítima no OMS) quanto a integridade (ausência de adulteração do payload em trânsito).
 
-## Contexto
+Além disso, há precedente real de cliente vazando segredo em logs da própria aplicação, exigindo uma arquitetura de credenciais que contenha o raio de impacto (*blast radius*) e permita rotação segura sem indisponibilidade durante a migração.
 
-O OMS enviará eventos contendo dados de pedidos para endpoints HTTP externos operados por clientes B2B. Como os endpoints dos clientes ficam expostos à internet, o receptor precisa validar de forma criptográfica:
-1. **Autenticidade:** que a requisição foi realmente emitida pelo OMS.
-2. **Integridade:** que o corpo do payload não foi adulterado em trânsito.
+## Direcionadores da Decisão
 
-Além disso, já houve histórico de cliente vazando credencial em logs da própria aplicação (`[09:22] Diego`), o que torna indispensável isolar o impacto de um vazamento e viabilizar troca de segredo sem indisponibilidade (zero-downtime rotation).
-
-## Decisão
-
-Adotar assinatura **HMAC-SHA256 sobre o corpo bruto da requisição** com **secret única por endpoint de webhook** e **rotação via API com período de carência (grace period) de 24 horas**:
-
-1. **Algoritmo e header:** O worker calcula o HMAC-SHA256 do payload JSON usando a secret do endpoint e envia o resultado no header `X-Signature`, acompanhado de `X-Timestamp` (permitindo detecção de replay attack pelo cliente) e `X-Webhook-Id` (identificando qual cadastro originou o envio).
-2. **Secret gerada pelo servidor, única por endpoint:** No cadastro do webhook (`POST`), o OMS gera uma secret exclusiva para aquele endpoint e a retorna na criação. Cada configuração armazena sua própria secret associada a `url`, `customer_id` e estado ativo.
-3. **Rotação com grace period de 24h:** Expor endpoint para o cliente solicitar rotação da secret. Durante 24 horas após a rotação, tanto a secret nova quanto a anterior permanecem válidas em paralelo para permitir migração segura do lado do cliente; encerrado o prazo, a secret antiga é invalidada.
-4. **Higiene de logs e revisão de segurança:** O transporte exige HTTPS (validação Zod) e a implementação de HMAC e geração de secret passará por revisão obrigatória de segurança (mínimo de 2 dias úteis reservados para Sofia antes do deploy). No logger Pino ([src/shared/logger/index.ts](../../src/shared/logger/index.ts)), os campos de secret devem ser protegidos contra exposição em log via `redactPaths`.
+- Garantir autenticidade e integridade verificáveis por qualquer cliente B2B com bibliotecas padrão de mercado.
+- Isolar o impacto de vazamento de credencial a um único endpoint cadastrado, sem afetar outros clientes.
+- Viabilizar rotação de credenciais sem janela de indisponibilidade para entregas em trânsito.
+- Proteger o transporte com TLS obrigatório (`https://`) e viabilizar proteção contra *replay attacks*.
+- Submeter os mecanismos críticos de assinatura e geração de segredos à revisão dedicada de segurança antes do deploy.
 
 ## Alternativas Consideradas
 
-### 1. Secret global única compartilhada por toda a plataforma OMS
-- **Prós:** Implementação mais simples (uma variável de ambiente) e sem necessidade de armazenar secret por cadastro.
-- **Contras:** Raio de impacto (blast radius) catastrófico: se um único cliente vazar a secret em seus logs — cenário já ocorrido no passado —, todos os demais clientes B2B ficam expostos a forjamento de eventos e precisariam rotacionar credenciais simultaneamente.
-- **Motivo do descarte:** Risco inaceitável de segurança multi-tenant (`[09:21] Sofia`, `[09:22] Diego`).
+1. **HMAC-SHA256 com secret única por endpoint e rotação com grace period de 24 horas**
+2. **HMAC-SHA256 com secret global única compartilhada pela plataforma**
+3. **HMAC-SHA256 por endpoint com rotação imediata (sem grace period)**
 
-### 2. Rotação imediata sem período de carência (invalidação instantânea da secret antiga)
-- **Prós:** Modelo de dados mais simples (apenas uma coluna `secret`, sem controle de expiração da anterior).
-- **Contras:** Qualquer evento em trânsito ou atraso na atualização da configuração no servidor do cliente causaria falhas imediatas de verificação de assinatura, gerando janela de indisponibilidade a cada rotação.
-- **Motivo do descarte:** Incompatível com operação segura sem downtime na migração dos clientes (`[09:21] Sofia`, `[09:22] Sofia`).
+## Decisão
+
+Opção escolhida: **HMAC-SHA256 com secret única por endpoint e rotação com grace period de 24 horas**, porque combina o padrão criptográfico universal de mercado com isolamento por endpoint e migração segura sem downtime.
+
+Cada endpoint recebe uma secret exclusiva gerada pelo servidor no momento do cadastro, utilizada para assinar o corpo bruto da requisição em HMAC-SHA256 acompanhada de timestamp de envio (para detecção de *replay attack*) e identificador do webhook. Quando o cliente solicita rotação, a secret anterior permanece válida em paralelo por 24 horas antes de ser expirada. Todo o tráfego exige HTTPS e os campos de secret devem ser protegidos contra vazamento no mecanismo de redaction do logger.
+
+## Prós e Contras das Alternativas
+
+### HMAC-SHA256 com secret única por endpoint e rotação com grace period de 24 horas
+- **Prós:** Padrão de mercado amplamente suportado em qualquer stack utilizada pelos clientes B2B.
+- **Prós:** Confinamento do *blast radius*: vazamento de uma secret compromete apenas um endpoint específico.
+- **Prós:** Janela de convivência de 24 horas permite atualizar receptores do cliente sem quebrar entregas em trânsito.
+- **Contras:** Aumenta a complexidade do modelo de dados e da rotina de assinatura durante o período de convivência de duas chaves.
+- **Contras:** A secret precisa permanecer recuperável pelo worker para assinar requisições outbound, exigindo cuidados rigorosos de armazenamento e redaction em logs.
+
+### HMAC-SHA256 com secret global única compartilhada pela plataforma
+- **Prós:** Configuração trivial via variável de ambiente única, sem armazenamento por cadastro.
+- **Prós:** Dispensa endpoint e lógica de rotação individual por cliente.
+- **Contras:** Vazamento por um único cliente compromete toda a plataforma e exige coordenação emergencial com todos os clientes simultaneamente.
+- **Contras:** Incompatível com o histórico real de exposição acidental de credenciais em logs de clientes.
+
+### HMAC-SHA256 por endpoint com rotação imediata (sem grace period)
+- **Prós:** Mantém apenas uma secret ativa por endpoint, simplificando persistência e assinatura.
+- **Prós:** Revogação instantânea da credencial anterior.
+- **Contras:** Quebra imediatamente a validação de eventos em trânsito ou enquanto o cliente ainda atualiza sua configuração.
+- **Contras:** Torna a rotação rotineira uma operação de alto risco com indisponibilidade garantida.
 
 ## Consequências
 
-### Positivas
-- **Padrão de mercado:** HMAC-SHA256 possui suporte nativo e bibliotecas consolidadas em todas as linguagens usadas pelos clientes B2B.
-- **Isolamento de incidentes:** Vazamento de uma secret afeta exclusivamente um único endpoint de um único cliente.
-- **Rotação sem indisponibilidade:** O grace period de 24 horas permite atualizar o receptor do cliente com segurança antes de aposentar a credencial antiga.
-- **Proteção complementar contra replay:** Combinado com `X-Timestamp` e TLS obrigatório (`https://`), fornece base sólida de segurança de transporte e aplicação.
+A decisão oferece nível de segurança compatível com integrações B2B em produção, isolando incidentes de vazamento e permitindo rotação segura sem coordenação de parada. A obrigatoriedade de revisão dedicada de segurança (mínimo de 2 dias úteis antes do deploy) mitiga erros sutis na geração de entropia e no cálculo da assinatura.
 
-### Negativas e Trade-offs
-- **Complexidade na assinatura durante o grace period:** Durante as 24 horas de transição, o modelo de dados precisa manter a secret anterior com timestamp de expiração, e o mecanismo de envio/validação deve comportar a convivência temporária das duas chaves até a expiração.
-- **Armazenamento sensível no banco:** Diferente de senhas de usuários (hasheadas com `bcrypt` em `users.passwordHash`), a secret HMAC precisa ser legível pelo worker para assinar payloads outbound, exigindo cuidados redobrados de acesso ao banco e redaction em logs.
-- **Dependência de revisão de segurança no cronograma:** Exige reserva explícita de 2 dias úteis de revisão da equipe de segurança antes do deploy em produção.
+Como trade-off, o time assume maior complexidade na gestão do ciclo de vida de duas credenciais temporárias por endpoint e na proteção contra exposição de secrets em banco e logs (exigindo extensão da lista de redaction do Pino já existente no projeto).
 
-## Rastreabilidade
+## Referências
 
-- `TRANSCRICAO.md`: `[09:19] Sofia`, `[09:20] Sofia`, `[09:20] Bruno`, `[09:21] Sofia`, `[09:21] Bruno`, `[09:22] Diego`, `[09:22] Sofia`, `[09:23] Sofia`, `[09:31] Marcos`, `[09:44] Diego`, `[09:44] Sofia`, `[09:46] Sofia`
-- Código base: `src/shared/logger/index.ts`, `prisma/schema.prisma`
+- `TRANSCRICAO.md` — `[09:19] Sofia`, `[09:20] Sofia`, `[09:21] Sofia`, `[09:22] Diego`, `[09:22] Sofia`, `[09:23] Sofia`, `[09:31] Marcos`, `[09:44] Diego`, `[09:44] Sofia`, `[09:46] Sofia`
+- `src/shared/logger/index.ts:4-19` — Configuração de `redactPaths` do Pino a ser estendida para segredos de webhook
+- `prisma/schema.prisma:25-38` — Contraste com credenciais hasheadas (`passwordHash`) existentes no OMS

@@ -1,58 +1,68 @@
 # ADR-002: Worker em Processo Separado com Polling de 2 Segundos
 
-## Status
+**Status:** Aceito
+**Data:** 2026-11-26
+**Depende de:** [ADR-001: Adoção do Padrão Transactional Outbox no MySQL](./ADR-001-outbox-no-mysql.md)
+**Relacionado a:**
+- [ADR-003: Política de Retry com Backoff Exponencial e DLQ em Tabela Separada](./ADR-003-retry-backoff-exponencial-e-dlq.md)
+- [ADR-006: Reuso Máximo dos Padrões Arquiteturais e Componentes Existentes](./ADR-006-reuso-dos-padroes-existentes.md)
 
-Aceito — definido na reunião técnica de arquitetura (quinta-feira, 09:00).
+## Contexto e Declaração do Problema
 
-**Decisores:** Larissa (Tech Lead), Diego (Engenheiro Sênior, Plataforma), Bruno (Engenheiro Pleno, Pedidos), Marcos (PM).
+Com os eventos de notificação persistidos na outbox transacional no MySQL ([ADR-001](./ADR-001-outbox-no-mysql.md)), é necessário definir a estratégia de execução e consumo desses eventos para entregá-los aos clientes B2B abaixo do limite de 10 segundos validado com o negócio.
 
-## Contexto
+O banco de dados em produção é MySQL 8.0, que não oferece mecanismo nativo de pub/sub como `LISTEN/NOTIFY` do PostgreSQL. A aplicação atual opera como um processo HTTP único em Node.js conectado via Prisma, sendo necessário decidir entre acoplar o consumidor ao processo da API, adotar disparo reativo via banco ou isolar o worker em um processo dedicado com polling periódico.
 
-Com a adoção do padrão Outbox no MySQL ([ADR-001](./ADR-001-outbox-no-mysql.md)), é necessário definir onde e como os eventos pendentes da tabela `webhook_outbox` serão consumidos e entregues aos clientes B2B.
+## Direcionadores da Decisão
 
-Os clientes definiram que entregas abaixo de 10 segundos atendem à expectativa de "tempo real" (`[09:02] Marcos`). O banco de dados do OMS é MySQL 8.0 ([docker-compose.yml](../../docker-compose.yml)), que não dispõe de um mecanismo nativo de pub/sub como `LISTEN/NOTIFY` do PostgreSQL. Além disso, a aplicação atual possui um único entry-point HTTP em [src/server.ts](../../src/server.ts) e usa `PrismaClient` instanciado em [src/config/database.ts](../../src/config/database.ts).
-
-## Decisão
-
-Executar o consumidor da outbox como um **processo Node.js separado** operando em **polling contínuo a cada 2 segundos**:
-
-1. Criar um novo entry-point `src/worker.ts` (análogo a `src/server.ts`) com script dedicado `npm run worker` em `package.json`, concentrando a lógica de processamento dentro do módulo de webhooks (`src/modules/webhooks/webhook.worker.ts` ou `webhook.processor.ts`).
-2. O processo worker abre sua própria instância de `PrismaClient` conectada ao mesmo banco (`DATABASE_URL`), já que o pool do Prisma é isolado por processo.
-3. A cada ciclo de **2 segundos**, o worker consulta os eventos pendentes mais antigos em pequenos lotes (ordenados por `created_at`), realiza o disparo HTTP (com timeout de 10 segundos) e atualiza o status do registro.
-4. Operar inicialmente em modelo **single-worker**, garantindo ordenação implícita por `order_id` conforme `created_at` na outbox, documentando explicitamente que **não há garantia de ordenação global** caso haja escala horizontal futura.
+- Atender ao requisito de latência percebida abaixo de 10 segundos com previsibilidade.
+- Isolar o ciclo de vida do consumidor de eventos contra reinícios, deploys ou sobrecarga da API HTTP.
+- Manter simplicidade arquitetural compatível com MySQL 8.0 e com um time pequeno.
+- Preservar ordenação natural das notificações por pedido sem introduzir coordenação distribuída prematura.
 
 ## Alternativas Consideradas
 
-### 1. Executar o loop do worker dentro do mesmo processo da API (`src/server.ts`)
-- **Prós:** Apenas um processo para fazer deploy e monitorar; compartilha o mesmo `PrismaClient`.
-- **Contras:** Reinícios, deploys ou falhas da API derrubam ou interrompem o processamento de webhooks; picos de envio HTTP competem por CPU e event loop com as requisições REST do OMS.
-- **Motivo do descarte:** Desacoplamento operacional considerado obrigatório (`[09:11] Diego`).
+1. **Worker em processo Node.js separado com polling a cada 2 segundos (single-worker)**
+2. **Loop de consumo embutido no mesmo processo da API HTTP**
+3. **Triggers do MySQL para notificação reativa de novos eventos**
 
-### 2. Triggers do MySQL para notificação reativa
-- **Prós:** Reação imediata ao `INSERT` na outbox, sem ciclos de polling ocioso.
-- **Contras:** Triggers no MySQL executam apenas SQL e não notificam processos externos nativamente; acionar o worker exigiria soluções frágeis (como escrita em arquivo ou chamadas externas não padronizadas a partir do banco).
-- **Motivo do descarte:** Complexidade desnecessária e arquitetura anti-idiomática no MySQL, dado que polling de 2 segundos atende com folga o requisito de `< 10s` (`[09:09] Diego`).
+## Decisão
 
-### 3. Múltiplos workers em paralelo com particionamento por `order_id` ou lock pessimista desde o dia 1
-- **Prós:** Maior vazão horizontal desde o lançamento.
-- **Contras:** Introduz complexidade de coordenação concorrente (particionamento por `order_id` ou lock pessimista) sem demanda de volume comprovada, além de os clientes não exigirem ordenação global.
-- **Motivo do descarte:** Adiado para necessidade futura de escala (`[09:12] Diego`, `[09:13] Diego`).
+Opção escolhida: **Worker em processo Node.js separado com polling a cada 2 segundos (single-worker)**, porque desacopla o ciclo de vida operacional da API REST, atende com folga o requisito de entrega abaixo de 10 segundos e evita gambiarras reativas no MySQL.
+
+O worker compartilha a mesma base de código, stack TypeScript/Prisma e banco MySQL, porém inicia por um ponto de entrada dedicado com sua própria instância de cliente Prisma. Operando inicialmente como instância única e lendo pequenos lotes ordenados cronologicamente, oferece ordenação implícita por pedido (sem promessa de ordenação global).
+
+## Prós e Contras das Alternativas
+
+### Worker em processo Node.js separado com polling a cada 2 segundos (single-worker)
+- **Prós:** Reinícios ou deploys da API HTTP não interrompem o processamento de entregas outbound.
+- **Prós:** Intervalo de 2 segundos atende confortavelmente a meta de latência abaixo de 10 segundos.
+- **Prós:** Modelo single-worker garante ordenação implícita por pedido sem complexidade de locking distribuído.
+- **Contras:** Introduz latência mínima de até 2 segundos no pior caso e consultas leves recorrentes mesmo em ociosidade.
+- **Contras:** Adiciona um segundo processo Node.js para operar, monitorar e manter pool próprio de conexões no MySQL.
+
+### Loop de consumo embutido no mesmo processo da API HTTP
+- **Prós:** Apenas um processo para implantar, monitorar e gerenciar conexões de banco.
+- **Prós:** Elimina necessidade de ponto de entrada adicional na aplicação.
+- **Contras:** Qualquer reinício, falha ou deploy da API interrompe imediatamente o worker de webhooks.
+- **Contras:** Picos de chamadas HTTP outbound competem por event loop e memória com requisições REST de pedidos.
+
+### Triggers do MySQL para notificação reativa de novos eventos
+- **Prós:** Reação imediata à inserção do evento sem latência de intervalo de polling.
+- **Prós:** Elimina consultas periódicas ao banco quando não há eventos pendentes.
+- **Contras:** MySQL não possui `LISTEN/NOTIFY` nativo e triggers executam apenas SQL, não notificando processos externos de forma limpa.
+- **Contras:** Exigiria improvisos frágeis (como escrita em arquivos ou chamadas externas a partir do banco), elevando risco operacional.
 
 ## Consequências
 
-### Positivas
-- **Isolamento de ciclo de vida:** Deploys ou restarts da API HTTP não interrompem o worker (e vice-versa).
-- **Simplicidade operacional:** Mesma stack TypeScript/Prisma/MySQL, sem dependência de brokers externos ou mecanismos exóticos no banco.
-- **SLA atendido com folga:** Latência de polling de no máximo 2 segundos encaixa confortavelmente na meta de `< 10 segundos` validada com produto e clientes.
-- **Ordenação implícita por pedido:** Com single-worker lendo por `created_at`, transições rápidas de um mesmo pedido (`PAID` → `PROCESSING` → `SHIPPED`) tendem a ser enviadas na sequência correta.
+A separação em processo dedicado estabelece fronteira clara entre tráfego síncrono da API OMS e processamento assíncrono de notificações, garantindo resiliência operacional e previsibilidade de latência dentro do SLA comercial.
 
-### Negativas e Trade-offs
-- **Latência mínima de até 2 segundos:** Mesmo em carga baixa, um evento pode aguardar até o próximo tick de polling para iniciar o disparo.
-- **Consultas periódicas em idle:** O banco recebe uma query leve a cada 2 segundos mesmo quando não há eventos pendentes.
-- **Limitação conhecida de escala e ordenação:** O modelo single-worker não escala horizontalmente sem trabalho adicional; ao introduzir múltiplos workers no futuro, será necessário adotar particionamento por `order_id` ou locking explícito, e não existe garantia de ordenação global entre pedidos distintos.
-- **Conexões adicionais no MySQL:** O worker mantém seu próprio pool de conexões Prisma separado da API.
+Como trade-off explicitamente documentado, o modelo single-worker constitui uma limitação conhecida de escala horizontal e não garante ordenação global entre pedidos distintos. Caso o volume futuro exija múltiplos workers concorrentes, será necessária uma evolução arquitetural posterior (como particionamento por pedido ou lock pessimista).
 
-## Rastreabilidade
+## Referências
 
-- `TRANSCRICAO.md`: `[09:02] Marcos`, `[09:09] Diego`, `[09:09] Bruno`, `[09:10] Marcos`, `[09:10] Larissa`, `[09:11] Diego`, `[09:11] Larissa`, `[09:11] Bruno`, `[09:12] Larissa`, `[09:12] Diego`, `[09:13] Bruno`, `[09:13] Diego`, `[09:13] Larissa`, `[09:14] Marcos`, `[09:28] Bruno`, `[09:29] Diego`, `[09:30] Bruno`, `[09:42] Diego`
-- Código base: `src/server.ts`, `src/config/database.ts`, `package.json`, `docker-compose.yml`
+- `TRANSCRICAO.md` — `[09:02] Marcos`, `[09:09] Diego`, `[09:10] Larissa`, `[09:11] Diego`, `[09:11] Larissa`, `[09:12] Diego`, `[09:13] Larissa`, `[09:28] Bruno`, `[09:30] Bruno`
+- `src/server.ts:6-22` — Ponto de entrada HTTP atual e padrão de graceful shutdown
+- `src/config/database.ts:4-10` — Fábrica de criação de instância Prisma por processo
+- `package.json:10-21` — Scripts de execução e build da aplicação
+- `docker-compose.yml:1-25` — Ambiente MySQL 8.0 compartilhado
