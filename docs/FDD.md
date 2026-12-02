@@ -129,31 +129,30 @@ Todas as novas tabelas seguem a convenção de `prisma/schema.prisma`: chaves pr
 ### 6.1 Criação do Evento na Outbox (`OrderService.changeStatus`)
 
 ```mermaid
-%%{init: {'theme': 'base', 'themeVariables': { 'primaryColor': '#1e3a8a', 'primaryTextColor': '#f8fafc', 'primaryBorderColor': '#60a5fa', 'actorBkg': '#1e3a8a', 'actorBorder': '#60a5fa', 'actorTextColor': '#f8fafc', 'actorLineColor': '#3b82f6', 'signalColor': '#3b82f6', 'signalTextColor': '#3b82f6', 'labelBoxBkgColor': '#1e293b', 'labelBoxBorderColor': '#60a5fa', 'labelTextColor': '#f8fafc', 'loopTextColor': '#3b82f6' }}}%%
+%%{init: {"theme": "base", "themeVariables": {"primaryColor": "#1e3a8a", "primaryTextColor": "#f8fafc", "primaryBorderColor": "#60a5fa", "actorBkg": "#1e3a8a", "actorBorder": "#60a5fa", "actorTextColor": "#f8fafc", "actorLineColor": "#3b82f6", "signalColor": "#3b82f6", "signalTextColor": "#3b82f6", "labelBoxBkgColor": "#1e293b", "labelBoxBorderColor": "#60a5fa", "labelTextColor": "#f8fafc", "loopTextColor": "#3b82f6"}}}%%
 sequenceDiagram
-    participant Op as Operador API
+    participant Op as "Operador API"
     participant OS as OrderService
     participant Pub as WebhookPublisher
     participant DB as MySQL
 
-    Op->>OS: PATCH orders status
-    OS->>DB: BEGIN TRANSACTION
-    OS->>DB: Valida transição e estoque
-    OS->>DB: Atualiza order e history
-    OS->>Pub: publishWebhookEvent
+    Op->>OS: PATCH status pedido
+    OS->>DB: Inicia transação
+    OS->>DB: Atualiza pedido e estoque
+    OS->>Pub: Publica evento webhook
     Pub->>DB: Busca webhooks ativos
-    alt Nenhum webhook escuta status
+    alt Nenhum webhook compatível
         Pub-->>OS: Retorna sem inserir
     else Webhooks compatíveis encontrados
         Pub->>Pub: Monta snapshot enxuto
-        alt Payload maior que 64KB
-            Pub-->>OS: Erro WEBHOOK_PAYLOAD_TOO_LARGE
-            OS->>DB: ROLLBACK
-            OS-->>Op: 422 Unprocessable Entity
+        alt Payload excede 64KB
+            Pub-->>OS: Erro payload excedido
+            OS->>DB: Executa rollback
+            OS-->>Op: HTTP 422
         else Payload válido
-            Pub->>DB: INSERT webhook_outbox
-            OS->>DB: COMMIT
-            OS-->>Op: 200 OK
+            Pub->>DB: Insere na outbox
+            OS->>DB: Executa commit
+            OS-->>Op: HTTP 200
         end
     end
 ```
@@ -168,20 +167,20 @@ sequenceDiagram
 ### 6.2 Processamento pelo Worker, Retry e Movimentação para DLQ
 
 ```mermaid
-%%{init: {'theme': 'base', 'themeVariables': { 'primaryColor': '#1e3a8a', 'primaryTextColor': '#f8fafc', 'primaryBorderColor': '#60a5fa', 'lineColor': '#3b82f6', 'secondaryColor': '#0f766e', 'tertiaryColor': '#1e293b', 'edgeLabelBackground': '#1e293b', 'textColor': '#f8fafc' }}}%%
+%%{init: {"theme": "base", "themeVariables": {"primaryColor": "#1e3a8a", "primaryTextColor": "#f8fafc", "primaryBorderColor": "#60a5fa", "lineColor": "#3b82f6", "secondaryColor": "#0f766e", "tertiaryColor": "#1e293b", "edgeLabelBackground": "#1e293b", "textColor": "#f8fafc"}}}%%
 flowchart TD
-    Tick["Polling a cada 2s"] --> Fetch["Buscar lote pendente"]
-    Fetch --> HasItems{"Lote vazio"}
-    HasItems -->|Sim| Sleep["Aguardar 2s"]
-    HasItems -->|Não| MarkProc["Marcar PROCESSING"]
-    MarkProc --> Sign["Assinar HMAC-SHA256"]
-    Sign --> Send["HTTP POST timeout 10s"]
-    Send --> LogDel["Gravar webhook_deliveries"]
-    LogDel --> CheckRes{"HTTP 2xx"}
-    CheckRes -->|Sim| MarkDone["Marcar DELIVERED"]
-    CheckRes -->|Não| CheckMax{"Tentativas menor 5"}
-    CheckMax -->|Sim| Schedule["Agendar backoff exponencial"]
-    CheckMax -->|Não| MoveDLQ["Mover para webhook_dead_letter"]
+    Tick[Polling 2s] --> Fetch[Buscar lote pendente]
+    Fetch --> HasItems{Lote vazio}
+    HasItems -->|Sim| Sleep[Aguardar 2s]
+    HasItems -->|Não| MarkProc[Marcar PROCESSING]
+    MarkProc --> Sign[Assinar HMAC]
+    Sign --> Send[Enviar HTTPS POST]
+    Send --> LogDel[Gravar delivery]
+    LogDel --> CheckRes{HTTP 2xx}
+    CheckRes -->|Sim| MarkDone[Marcar DELIVERED]
+    CheckRes -->|Não| CheckMax{Retries menor 5}
+    CheckMax -->|Sim| Schedule[Agendar backoff]
+    CheckMax -->|Não| MoveDLQ[Mover para DLQ]
     MarkDone --> Fetch
     Schedule --> Fetch
     MoveDLQ --> Fetch

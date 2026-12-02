@@ -37,14 +37,13 @@ Do ponto de vista técnico, a transição de status em `OrderService.changeStatu
 ### Visão Arquitetural
 
 ```mermaid
-%%{init: {'theme': 'base', 'themeVariables': { 'primaryColor': '#1e3a8a', 'primaryTextColor': '#f8fafc', 'primaryBorderColor': '#60a5fa', 'lineColor': '#3b82f6', 'secondaryColor': '#0f766e', 'tertiaryColor': '#1e293b', 'edgeLabelBackground': '#1e293b', 'textColor': '#f8fafc' }}}%%
 flowchart LR
-    API["API OMS"] -->|Transação atômica| DB[("MySQL Outbox")]
-    DB -->|Polling 2s| Worker["Webhook Worker"]
-    Worker -->|HTTPS e HMAC| Client["Cliente B2B"]
-    Worker -->|Após 5 retries| DLQ[("MySQL DLQ")]
-    Admin["Usuário ADMIN"] -->|Replay manual| API
-    DLQ -.->|Reenfileira pendente| DB
+    API["API OMS (src/server.ts)"] -->|"Transação única no changeStatus"| DB[("MySQL - orders e webhook_outbox")]
+    DB -->|"Polling a cada 2s"| Worker["Worker Separado (src/worker.ts)"]
+    Worker -->|"HTTPS POST e HMAC-SHA256 (timeout 10s)"| Client["Endpoint do Cliente B2B"]
+    Worker -->|"Após 5 retries com backoff"| DLQ[("MySQL - webhook_dead_letter")]
+    Admin["Usuário ADMIN"] -->|"Replay manual autenticado"| APIReplay["Endpoint Admin (role ADMIN)"]
+    APIReplay -->|"Reinsere pendente e audita"| DB
 ```
 
 ### Pilares da Solução
